@@ -3,6 +3,7 @@ import {
   discoverMapleAccounts,
   fetchMapleUsage,
   mapleUsageInputSchema,
+  resetMapleUsageCache,
 } from "./server/maple-usage";
 
 export default function contribute(server: PluginServerContext) {
@@ -15,5 +16,7 @@ export default function contribute(server: PluginServerContext) {
     discover: discoverMapleAccounts,
     fetch: fetchMapleUsage,
   });
-  return () => {};
+  return () => {
+    resetMapleUsageCache();
+  };
 }

@@ -1,4 +1,4 @@
-import { access, readFile, stat } from "node:fs/promises";
+import { access, constants, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { execCommand } from "@getpaseo/plugin/server";
 import {
@@ -21,11 +21,12 @@ const ACCOUNT_KEY_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 const COMMAND_TIMEOUT_MS = 15_000;
 const COMMAND_MAX_BUFFER_BYTES = 1024 * 1024;
 const DATA_NAMESPACES = ["maple-agent", "maple-agent-prod", "maple-agent-dev"] as const;
+const HTTP_401_PATTERN = /\b(?:http(?:\/\d(?:\.\d)?)?\s+|status(?:\s+code)?[:\s]+)401\b/i;
+const HTTP_403_PATTERN = /\b(?:http(?:\/\d(?:\.\d)?)?\s+|status(?:\s+code)?[:\s]+)403\b/i;
 
 export const mapleUsageInputSchema = z
   .object({
     storePath: z.string().min(1),
-    authPath: z.string().min(1).optional(),
     expectedAccountId: z.string().min(1).optional(),
     home: z.string().min(1).optional(),
     xdgDataHome: z.string().min(1).optional(),
@@ -98,13 +99,21 @@ const mapleCliUsageSchema = z
   })
   .passthrough();
 
-const knownAccountLabels = new Map<string, string>();
-
+type MapleCliUsage = z.infer<typeof mapleCliUsageSchema>;
 type EnvMap = Record<string, string | undefined>;
+type StatKind = "file" | "dir" | null;
 
 interface DiscoveredStore {
+  kind: "store-v1" | "auth-json";
   storePath: string;
-  authPath?: string;
+}
+
+const knownAccountLabels = new Map<string, string>();
+let cachedCommand: string | null = null;
+
+export function resetMapleUsageCache(): void {
+  knownAccountLabels.clear();
+  cachedCommand = null;
 }
 
 function nonEmpty(value: string | undefined): string | undefined {
@@ -114,30 +123,22 @@ function nonEmpty(value: string | undefined): string | undefined {
 }
 
 function candidateDataDirs(env: EnvMap): string[] {
-  const candidates: string[] = [];
   const home = nonEmpty(env.HOME) ?? nonEmpty(env.USERPROFILE);
   const xdgDataHome = nonEmpty(env.XDG_DATA_HOME);
   const localAppData = nonEmpty(env.LOCALAPPDATA);
   const appData = nonEmpty(env.APPDATA);
 
+  const roots: string[] = [];
+  const extraDirs: string[] = [];
+
   if (process.platform === "darwin") {
     if (home) {
       const appSupport = path.join(home, "Library", "Application Support");
-      for (const ns of DATA_NAMESPACES) {
-        candidates.push(path.join(appSupport, ns));
-      }
-      candidates.push(path.join(appSupport, "cloud.opensecret.maple.agent"));
+      roots.push(appSupport);
+      extraDirs.push(path.join(appSupport, "cloud.opensecret.maple.agent"));
     }
-    if (xdgDataHome) {
-      for (const ns of DATA_NAMESPACES) {
-        candidates.push(path.join(xdgDataHome, ns));
-      }
-    }
-    if (home) {
-      for (const ns of DATA_NAMESPACES) {
-        candidates.push(path.join(home, ".local", "share", ns));
-      }
-    }
+    if (xdgDataHome) roots.push(xdgDataHome);
+    if (home) roots.push(path.join(home, ".local", "share"));
   } else if (process.platform === "win32") {
     for (const root of [
       localAppData,
@@ -145,48 +146,44 @@ function candidateDataDirs(env: EnvMap): string[] {
       home ? path.join(home, "AppData", "Local") : undefined,
       home ? path.join(home, "AppData", "Roaming") : undefined,
     ]) {
-      if (!root) continue;
-      for (const ns of DATA_NAMESPACES) {
-        candidates.push(path.join(root, ns));
-      }
+      if (root) roots.push(root);
     }
   } else {
-    if (xdgDataHome) {
-      for (const ns of DATA_NAMESPACES) {
-        candidates.push(path.join(xdgDataHome, ns));
-      }
-    }
-    if (home) {
-      for (const ns of DATA_NAMESPACES) {
-        candidates.push(path.join(home, ".local", "share", ns));
-      }
+    if (xdgDataHome) roots.push(xdgDataHome);
+    if (home) roots.push(path.join(home, ".local", "share"));
+  }
+
+  const candidates: string[] = [];
+  for (const root of roots) {
+    for (const ns of DATA_NAMESPACES) {
+      candidates.push(path.join(root, ns));
     }
   }
+  candidates.push(...extraDirs);
 
   return [...new Set(candidates.map((candidate) => path.resolve(candidate)))];
 }
 
-async function isRegularFile(filePath: string): Promise<boolean> {
+async function statKind(targetPath: string): Promise<StatKind> {
   try {
-    const info = await stat(filePath);
-    return info.isFile();
+    const info = await stat(targetPath);
+    if (info.isDirectory()) return "dir";
+    if (info.isFile()) return "file";
+    return null;
   } catch {
-    return false;
+    return null;
   }
 }
 
-async function isDirectory(dirPath: string): Promise<boolean> {
-  try {
-    const info = await stat(dirPath);
-    return info.isDirectory();
-  } catch {
+async function isExecutableFile(targetPath: string): Promise<boolean> {
+  if ((await statKind(targetPath)) !== "file") {
     return false;
   }
-}
-
-async function pathExists(targetPath: string): Promise<boolean> {
+  if (process.platform === "win32") {
+    return true;
+  }
   try {
-    await stat(targetPath);
+    await access(targetPath, constants.X_OK);
     return true;
   } catch {
     return false;
@@ -197,14 +194,13 @@ async function findMapleStore(env: EnvMap): Promise<DiscoveredStore | null> {
   for (const dataDir of candidateDataDirs(env)) {
     const storeV1 = path.join(dataDir, "store-v1");
     const authJson = path.join(dataDir, "auth.json");
-    const hasStoreV1 = await isDirectory(storeV1);
-    const hasAuthJson = await isRegularFile(authJson);
+    const [storeKind, authKind] = await Promise.all([statKind(storeV1), statKind(authJson)]);
 
-    if (hasStoreV1 || hasAuthJson) {
-      return {
-        storePath: hasStoreV1 ? storeV1 : authJson,
-        ...(hasAuthJson ? { authPath: authJson } : {}),
-      };
+    if (storeKind === "dir") {
+      return { kind: "store-v1", storePath: storeV1 };
+    }
+    if (authKind === "file") {
+      return { kind: "auth-json", storePath: authJson };
     }
   }
   return null;
@@ -234,12 +230,11 @@ function accountKeyFor(storePath: string, userId: string | undefined): string {
 }
 
 function buildLocatorInput(
-  store: DiscoveredStore,
+  storePath: string,
   userId: string | undefined,
   env: EnvMap,
 ): MapleUsageInput {
-  const input: MapleUsageInput = { storePath: store.storePath };
-  if (store.authPath) input.authPath = store.authPath;
+  const input: MapleUsageInput = { storePath };
   if (userId) input.expectedAccountId = userId;
   const home = nonEmpty(env.HOME) ?? nonEmpty(env.USERPROFILE);
   const xdgDataHome = nonEmpty(env.XDG_DATA_HOME);
@@ -266,9 +261,9 @@ export async function discoverMapleAccounts(scope: UsageScope): Promise<UsageAcc
   }
 
   let userId: string | undefined;
-  if (store.authPath) {
+  if (store.kind === "auth-json") {
     try {
-      userId = await readAuthUserId(store.authPath);
+      userId = await readAuthUserId(store.storePath);
     } catch {
       userId = undefined;
     }
@@ -276,7 +271,7 @@ export async function discoverMapleAccounts(scope: UsageScope): Promise<UsageAcc
 
   const key = accountKeyFor(store.storePath, userId);
   const label = knownAccountLabels.get(key);
-  const input = buildLocatorInput(store, userId, env);
+  const input = buildLocatorInput(store.storePath, userId, env);
 
   return [
     {
@@ -289,6 +284,14 @@ export async function discoverMapleAccounts(scope: UsageScope): Promise<UsageAcc
   ];
 }
 
+function setOrDeleteEnv(env: NodeJS.ProcessEnv, key: string, value: string | undefined): void {
+  if (value) {
+    env[key] = value;
+  } else {
+    delete env[key];
+  }
+}
+
 function buildCommandEnv(input: MapleUsageInput): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   if (input.home) {
@@ -297,18 +300,10 @@ function buildCommandEnv(input: MapleUsageInput): NodeJS.ProcessEnv {
       env.USERPROFILE = input.home;
     }
   }
-  if (input.xdgDataHome) {
-    env.XDG_DATA_HOME = input.xdgDataHome;
-  }
-  if (input.xdgConfigHome) {
-    env.XDG_CONFIG_HOME = input.xdgConfigHome;
-  }
-  if (input.appData) {
-    env.APPDATA = input.appData;
-  }
-  if (input.localAppData) {
-    env.LOCALAPPDATA = input.localAppData;
-  }
+  setOrDeleteEnv(env, "XDG_DATA_HOME", input.xdgDataHome);
+  setOrDeleteEnv(env, "XDG_CONFIG_HOME", input.xdgConfigHome);
+  setOrDeleteEnv(env, "APPDATA", input.appData);
+  setOrDeleteEnv(env, "LOCALAPPDATA", input.localAppData);
   return env;
 }
 
@@ -319,6 +314,12 @@ function isEnoent(error: unknown): boolean {
     "code" in error &&
     (error as { code?: unknown }).code === "ENOENT"
   );
+}
+
+function isTimeoutError(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const err = error as { code?: unknown; killed?: unknown; signal?: unknown };
+  return err.code === "ETIMEDOUT" || (err.killed === true && err.signal === "SIGTERM");
 }
 
 async function resolveFallbackCommand(input: MapleUsageInput): Promise<string | null> {
@@ -344,41 +345,55 @@ async function resolveFallbackCommand(input: MapleUsageInput): Promise<string | 
   }
 
   for (const candidate of candidates) {
-    try {
-      await access(candidate);
+    if (await isExecutableFile(candidate)) {
       return candidate;
-    } catch {
-      // Try next candidate.
     }
   }
   return null;
 }
 
 async function runMapleUsageCommand(input: MapleUsageInput): Promise<string> {
-  const env = buildCommandEnv(input);
   const options = {
-    env,
+    env: buildCommandEnv(input),
     timeout: COMMAND_TIMEOUT_MS,
     maxBuffer: COMMAND_MAX_BUFFER_BYTES,
   };
+
   const explicitBin = nonEmpty(process.env.MAPLE_AGENT_BIN);
   if (explicitBin) {
     const { stdout } = await execCommand(explicitBin, ["usage", "--json"], options);
     return stdout;
   }
 
+  const initial = cachedCommand ?? "maple-agent";
   try {
-    const { stdout } = await execCommand("maple-agent", ["usage", "--json"], options);
+    const { stdout } = await execCommand(initial, ["usage", "--json"], options);
+    cachedCommand = initial;
     return stdout;
   } catch (error) {
     if (!isEnoent(error)) {
       throw error;
     }
+    cachedCommand = null;
+
+    if (initial !== "maple-agent") {
+      try {
+        const { stdout } = await execCommand("maple-agent", ["usage", "--json"], options);
+        cachedCommand = "maple-agent";
+        return stdout;
+      } catch (pathError) {
+        if (!isEnoent(pathError)) {
+          throw pathError;
+        }
+      }
+    }
+
     const fallback = await resolveFallbackCommand(input);
     if (!fallback) {
       throw error;
     }
     const { stdout } = await execCommand(fallback, ["usage", "--json"], options);
+    cachedCommand = fallback;
     return stdout;
   }
 }
@@ -418,6 +433,13 @@ function classifyCommandFailure(error: unknown): UsageReport {
     };
   }
 
+  if (isTimeoutError(error)) {
+    return {
+      status: "error",
+      error: "maple-agent usage timed out",
+    };
+  }
+
   const rawText = extractCommandErrorText(error);
   const lower = rawText.toLowerCase();
 
@@ -429,7 +451,7 @@ function classifyCommandFailure(error: unknown): UsageReport {
   }
 
   if (
-    lower.includes("401") ||
+    HTTP_401_PATTERN.test(rawText) ||
     lower.includes("unauthorized") ||
     lower.includes("session expired") ||
     lower.includes("token expired") ||
@@ -442,7 +464,7 @@ function classifyCommandFailure(error: unknown): UsageReport {
     });
   }
 
-  if (lower.includes("403") || lower.includes("forbidden")) {
+  if (HTTP_403_PATTERN.test(rawText) || lower.includes("forbidden")) {
     return unavailable({
       kind: "rejected",
       status: 403,
@@ -456,57 +478,7 @@ function classifyCommandFailure(error: unknown): UsageReport {
   };
 }
 
-export async function fetchMapleUsage(rawInput: unknown): Promise<UsageReport> {
-  const input = mapleUsageInputSchema.parse(rawInput);
-
-  if (!(await pathExists(input.storePath))) {
-    throw new Error("Maple data store disappeared");
-  }
-
-  let currentUserId: string | undefined;
-  if (input.authPath && (await isRegularFile(input.authPath))) {
-    currentUserId = await readAuthUserId(input.authPath);
-    if (input.expectedAccountId && currentUserId && currentUserId !== input.expectedAccountId) {
-      throw new Error("Maple login account changed");
-    }
-  }
-
-  let stdout: string;
-  try {
-    stdout = await runMapleUsageCommand(input);
-  } catch (error) {
-    return classifyCommandFailure(error);
-  }
-
-  let rawJson: unknown;
-  try {
-    rawJson = JSON.parse(stdout);
-  } catch {
-    return {
-      status: "error",
-      error: "maple-agent usage returned invalid JSON",
-    };
-  }
-
-  const parsed = mapleCliUsageSchema.safeParse(rawJson);
-  if (!parsed.success) {
-    return {
-      status: "error",
-      error: "maple-agent usage output did not match expected format",
-    };
-  }
-
-  const data = parsed.data;
-  const reportedAccountId = data.account?.id ?? undefined;
-  if (input.expectedAccountId && reportedAccountId && reportedAccountId !== input.expectedAccountId) {
-    throw new Error("Maple usage response returned a different account");
-  }
-
-  const key = accountKeyFor(input.storePath, input.expectedAccountId ?? currentUserId);
-  if (data.account?.email) {
-    knownAccountLabels.set(key, data.account.email);
-  }
-
+function mapMapleUsageReport(data: MapleCliUsage): UsageReport {
   const windows: UsageWindow[] = data.windows.map((entry, index) => {
     const usedPct =
       typeof entry.used_pct === "number"
@@ -597,4 +569,59 @@ export async function fetchMapleUsage(rawInput: unknown): Promise<UsageReport> {
     ...(balances.length > 0 ? { balances } : {}),
     ...(details.length > 0 ? { details } : {}),
   };
+}
+
+export async function fetchMapleUsage(rawInput: unknown): Promise<UsageReport> {
+  const input = mapleUsageInputSchema.parse(rawInput);
+
+  const storeKind = await statKind(input.storePath);
+  if (!storeKind) {
+    throw new Error("Maple data store disappeared");
+  }
+
+  let currentUserId: string | undefined;
+  if (storeKind === "file") {
+    currentUserId = await readAuthUserId(input.storePath);
+    if (input.expectedAccountId && currentUserId && currentUserId !== input.expectedAccountId) {
+      throw new Error("Maple login account changed");
+    }
+  }
+
+  let stdout: string;
+  try {
+    stdout = await runMapleUsageCommand(input);
+  } catch (error) {
+    return classifyCommandFailure(error);
+  }
+
+  let rawJson: unknown;
+  try {
+    rawJson = JSON.parse(stdout);
+  } catch {
+    return {
+      status: "error",
+      error: "maple-agent usage returned invalid JSON",
+    };
+  }
+
+  const parsed = mapleCliUsageSchema.safeParse(rawJson);
+  if (!parsed.success) {
+    return {
+      status: "error",
+      error: "maple-agent usage output did not match expected format",
+    };
+  }
+
+  const data = parsed.data;
+  const reportedAccountId = data.account?.id ?? undefined;
+  if (input.expectedAccountId && reportedAccountId && reportedAccountId !== input.expectedAccountId) {
+    throw new Error("Maple usage response returned a different account");
+  }
+
+  const key = accountKeyFor(input.storePath, input.expectedAccountId ?? currentUserId);
+  if (data.account?.email) {
+    knownAccountLabels.set(key, data.account.email);
+  }
+
+  return mapMapleUsageReport(data);
 }

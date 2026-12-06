@@ -1,4 +1,4 @@
-import { access, constants, readFile, stat } from "node:fs/promises";
+import { access, constants, lstat, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { execCommand } from "@getpaseo/plugin/server";
 import {
@@ -19,10 +19,60 @@ import { z } from "zod";
 
 const ACCOUNT_KEY_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 const COMMAND_TIMEOUT_MS = 15_000;
-const COMMAND_MAX_BUFFER_BYTES = 1024 * 1024;
+const COMMAND_MAX_BUFFER_BYTES = 256 * 1024;
+const MAX_AUTH_FILE_BYTES = 64 * 1024;
+const MAX_KNOWN_LABELS = 100;
+const MAX_ERROR_LENGTH = 200;
 const DATA_NAMESPACES = ["maple-agent", "maple-agent-prod", "maple-agent-dev"] as const;
+
 const HTTP_401_PATTERN = /\b(?:http(?:\/\d(?:\.\d)?)?\s+|status(?:\s+code)?[:\s]+)401\b/i;
 const HTTP_403_PATTERN = /\b(?:http(?:\/\d(?:\.\d)?)?\s+|status(?:\s+code)?[:\s]+)403\b/i;
+const ANSI_ESCAPE_PATTERN = /\u001b\[[0-?]*[ -/]*[@-~]/g;
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/g;
+const SECRET_REDACTION_PATTERNS: readonly RegExp[] = [
+  /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi,
+  /\bAuthorization\s*:\s*[^\s,;]+(?:\s+[^\s,;]+)?/gi,
+  /\b(?:access_token|refresh_token|session_id|api_key|token)\s*[:=]\s*["']?[^\s"',;}{]+["']?/gi,
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
+];
+
+const SUBPROCESS_ENV_ALLOWLIST = [
+  "PATH",
+  "HOME",
+  "USERPROFILE",
+  "USER",
+  "LOGNAME",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "TERM",
+  "TZ",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "XDG_DATA_HOME",
+  "XDG_CONFIG_HOME",
+  "XDG_CACHE_HOME",
+  "XDG_STATE_HOME",
+  "XDG_RUNTIME_DIR",
+  "DBUS_SESSION_BUS_ADDRESS",
+  "SECURITYSESSIONID",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "SYSTEMROOT",
+  "COMSPEC",
+  "PATHEXT",
+  "WINDIR",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "NIX_SSL_CERT_FILE",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "NO_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "no_proxy",
+] as const;
 
 export const mapleUsageInputSchema = z
   .object({
@@ -116,6 +166,18 @@ export function resetMapleUsageCache(): void {
   cachedCommand = null;
 }
 
+function rememberAccountLabel(key: string, label: string): void {
+  if (knownAccountLabels.has(key)) {
+    knownAccountLabels.delete(key);
+  } else if (knownAccountLabels.size >= MAX_KNOWN_LABELS) {
+    const oldestKey = knownAccountLabels.keys().next().value;
+    if (oldestKey !== undefined) {
+      knownAccountLabels.delete(oldestKey);
+    }
+  }
+  knownAccountLabels.set(key, label);
+}
+
 function nonEmpty(value: string | undefined): string | undefined {
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim();
@@ -164,6 +226,29 @@ function candidateDataDirs(env: EnvMap): string[] {
   return [...new Set(candidates.map((candidate) => path.resolve(candidate)))];
 }
 
+function envFromLocatorInput(input: MapleUsageInput): EnvMap {
+  return {
+    HOME: input.home,
+    USERPROFILE: input.home,
+    XDG_DATA_HOME: input.xdgDataHome,
+    XDG_CONFIG_HOME: input.xdgConfigHome,
+    APPDATA: input.appData,
+    LOCALAPPDATA: input.localAppData,
+  };
+}
+
+function isAllowedStorePath(input: MapleUsageInput): boolean {
+  if (!path.isAbsolute(input.storePath)) {
+    return false;
+  }
+  const resolved = path.resolve(input.storePath);
+  const allowedDirs = candidateDataDirs(envFromLocatorInput(input));
+  return allowedDirs.some(
+    (dir) =>
+      resolved === path.join(dir, "store-v1") || resolved === path.join(dir, "auth.json"),
+  );
+}
+
 async function statKind(targetPath: string): Promise<StatKind> {
   try {
     const info = await stat(targetPath);
@@ -207,6 +292,10 @@ async function findMapleStore(env: EnvMap): Promise<DiscoveredStore | null> {
 }
 
 async function readAuthUserId(authPath: string): Promise<string | undefined> {
+  const info = await lstat(authPath);
+  if (!info.isFile() || info.size > MAX_AUTH_FILE_BYTES) {
+    return undefined;
+  }
   const raw = await readFile(authPath, "utf8");
   let parsed: unknown;
   try {
@@ -293,7 +382,20 @@ function setOrDeleteEnv(env: NodeJS.ProcessEnv, key: string, value: string | und
 }
 
 function buildCommandEnv(input: MapleUsageInput): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env };
+  const env: NodeJS.ProcessEnv = {};
+
+  for (const key of SUBPROCESS_ENV_ALLOWLIST) {
+    const value = process.env[key];
+    if (value !== undefined) {
+      env[key] = value;
+    }
+  }
+  for (const [key, value] of Object.entries(process.env)) {
+    if (key.startsWith("MAPLE_") && key !== "MAPLE_AGENT_BIN" && value !== undefined) {
+      env[key] = value;
+    }
+  }
+
   if (input.home) {
     env.HOME = input.home;
     if (process.platform === "win32") {
@@ -322,8 +424,9 @@ function isTimeoutError(error: unknown): boolean {
   return err.code === "ETIMEDOUT" || (err.killed === true && err.signal === "SIGTERM");
 }
 
-async function resolveFallbackCommand(input: MapleUsageInput): Promise<string | null> {
-  const home = input.home ?? nonEmpty(process.env.HOME) ?? nonEmpty(process.env.USERPROFILE);
+async function resolveFallbackCommand(): Promise<string | null> {
+  // Always use the daemon's own home directory, never a session-supplied input.home.
+  const home = nonEmpty(process.env.HOME) ?? nonEmpty(process.env.USERPROFILE);
   const binary = process.platform === "win32" ? "maple-agent.exe" : "maple-agent";
   const candidates: string[] = [];
 
@@ -357,6 +460,7 @@ async function runMapleUsageCommand(input: MapleUsageInput): Promise<string> {
     env: buildCommandEnv(input),
     timeout: COMMAND_TIMEOUT_MS,
     maxBuffer: COMMAND_MAX_BUFFER_BYTES,
+    ...(process.platform === "win32" ? {} : { shell: false as const }),
   };
 
   const explicitBin = nonEmpty(process.env.MAPLE_AGENT_BIN);
@@ -388,7 +492,7 @@ async function runMapleUsageCommand(input: MapleUsageInput): Promise<string> {
       }
     }
 
-    const fallback = await resolveFallbackCommand(input);
+    const fallback = await resolveFallbackCommand();
     if (!fallback) {
       throw error;
     }
@@ -409,7 +513,9 @@ function extractCommandErrorText(error: unknown): string {
       "stdout" in error && typeof (error as { stdout?: unknown }).stdout === "string"
         ? (error as { stdout: string }).stdout.trim()
         : "";
-    if (stdout) return stdout;
+    if (stdout && !stdout.startsWith("{") && !stdout.startsWith("[")) {
+      return stdout;
+    }
   }
   if (error instanceof Error && error.message.trim()) {
     return error.message.trim();
@@ -417,12 +523,22 @@ function extractCommandErrorText(error: unknown): string {
   return "Failed to run maple-agent usage";
 }
 
-function firstLine(text: string): string {
-  const line = text
-    .split(/\r?\n/)
-    .map((part) => part.trim())
-    .find((part) => part.length > 0);
-  return line ?? text;
+function sanitizeErrorMessage(text: string): string {
+  const first =
+    text
+      .replace(ANSI_ESCAPE_PATTERN, "")
+      .split(/\r?\n/)
+      .map((part) => part.replace(CONTROL_CHAR_PATTERN, " ").trim())
+      .find((part) => part.length > 0) ?? "Failed to run maple-agent usage";
+
+  let redacted = first;
+  for (const pattern of SECRET_REDACTION_PATTERNS) {
+    redacted = redacted.replace(pattern, "[redacted]");
+  }
+  if (redacted.length > MAX_ERROR_LENGTH) {
+    return `${redacted.slice(0, MAX_ERROR_LENGTH - 3)}...`;
+  }
+  return redacted;
 }
 
 function classifyCommandFailure(error: unknown): UsageReport {
@@ -474,7 +590,7 @@ function classifyCommandFailure(error: unknown): UsageReport {
 
   return {
     status: "error",
-    error: firstLine(rawText),
+    error: sanitizeErrorMessage(rawText),
   };
 }
 
@@ -482,7 +598,7 @@ function mapMapleUsageReport(data: MapleCliUsage): UsageReport {
   const windows: UsageWindow[] = data.windows.map((entry, index) => {
     const usedPct =
       typeof entry.used_pct === "number"
-        ? entry.used_pct
+        ? Math.max(0, entry.used_pct)
         : typeof entry.remaining_pct === "number"
           ? Math.max(0, 100 - entry.remaining_pct)
           : null;
@@ -500,7 +616,7 @@ function mapMapleUsageReport(data: MapleCliUsage): UsageReport {
       tone: toneFromUsedPct(usedPct),
     });
     if (typeof entry.remaining_pct === "number") {
-      window.remainingPct = entry.remaining_pct;
+      window.remainingPct = Math.min(100, Math.max(0, entry.remaining_pct));
     }
     return window;
   });
@@ -574,6 +690,10 @@ function mapMapleUsageReport(data: MapleCliUsage): UsageReport {
 export async function fetchMapleUsage(rawInput: unknown): Promise<UsageReport> {
   const input = mapleUsageInputSchema.parse(rawInput);
 
+  if (!isAllowedStorePath(input)) {
+    throw new Error("Invalid Maple data store path");
+  }
+
   const storeKind = await statKind(input.storePath);
   if (!storeKind) {
     throw new Error("Maple data store disappeared");
@@ -620,7 +740,7 @@ export async function fetchMapleUsage(rawInput: unknown): Promise<UsageReport> {
 
   const key = accountKeyFor(input.storePath, input.expectedAccountId ?? currentUserId);
   if (data.account?.email) {
-    knownAccountLabels.set(key, data.account.email);
+    rememberAccountLabel(key, data.account.email);
   }
 
   return mapMapleUsageReport(data);

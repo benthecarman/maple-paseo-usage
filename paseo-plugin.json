@@ -1,0 +1,9 @@
+{
+  "id": "maple-paseo-usage",
+  "name": "Maple Usage",
+  "description": "Show Maple plan usage and credit balances on Paseo's Usage screen.",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.19.2"
+  }
+}

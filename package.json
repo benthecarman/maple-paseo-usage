@@ -1,0 +1,21 @@
+{
+  "name": "maple-paseo-usage",
+  "private": true,
+  "version": "0.1.0",
+  "files": [
+    "paseo-plugin.json",
+    "OVERVIEW.md",
+    "icon.svg",
+    "index.server.ts",
+    "server/"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "0.19.2",
+    "@types/node": "^26.6.11",
+    "typescript": "^5.9.3",
+    "zod": "^4.4.3"
+  }
+}

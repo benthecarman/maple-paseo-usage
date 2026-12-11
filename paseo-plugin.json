@@ -2,6 +2,7 @@
   "id": "maple-paseo-usage",
   "name": "Maple Usage",
   "description": "Show Maple plan usage and credit balances on Paseo's Usage screen.",
+  "icon": "assets/icon.png",
   "media": [],
   "requirements": {
     "paseo": ">=0.19.2"

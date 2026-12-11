@@ -6,6 +6,7 @@
     "paseo-plugin.json",
     "OVERVIEW.md",
     "README.md",
+    "assets/",
     "icon.svg",
     "index.server.ts",
     "server/"
